@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import json
+import json, os, shutil
 
 BOOK = [
  ("Mt. Rainier","peak",46.8523,-121.7603),("Mt. Hood","peak",45.3736,-121.6960),
@@ -227,6 +227,9 @@ var CANADA = /*__CANADA_DATA__*/;
 var MEXICO = /*__MEXICO_DATA__*/;
 var TZ_PAC = /*__TZPAC_DATA__*/;
 var TZ_MTN = /*__TZMTN_DATA__*/;
+// baked overlays are loaded once at startup from sidecar JSON files in docs/ (see loadOverlayData)
+var EMPTY_FC={type:'FeatureCollection',features:[]};
+var PEAKS_DATA=EMPTY_FC,TH_DATA=EMPTY_FC,ACCESS_DATA=EMPTY_FC,TRIBAL_DATA=EMPTY_FC;
 window.addEventListener('load', function(){
   var M=L.Projection.SphericalMercator, E=20037508.342789244, R=6371000;
   function rad(d){return d*Math.PI/180} function deg(r){return r*180/Math.PI}
@@ -604,13 +607,17 @@ window.addEventListener('load', function(){
     var xmin=-R3857+c.x*span,xmax=xmin+span,ymax=R3857-c.y*span,ymin=ymax-span;
     return this._url+'/export?bbox='+xmin+','+ymin+','+xmax+','+ymax+'&bboxSR=3857&imageSR=3857&size=256,256&format=png32&transparent=true&'+(this.options.exp||'layers=show:5')+'&dpi=96&f=image';}});
   var dimPriv=new EsriDyn(PRIV_URL,{pane:'dimPrivPane',opacity:0.6,maxZoom:22,exp:'layers=show:5'});
-  document.getElementById('t_dimpriv').onchange=function(e){if(e.target.checked)dimPriv.addTo(map);else map.removeLayer(dimPriv);};
+  // keep the tile layer attached but hide its pane when off, so toggling never re-fetches tiles
+  dimPriv.addTo(map);dpp.style.display='none';
+  document.getElementById('t_dimpriv').onchange=function(e){dpp.style.display=e.target.checked?'':'none';};
   // Trails: USGS National Map managed trails (National Scenic/Historic = layer 11, all trails = layer 37), live per-tile
   map.createPane('trailPane');var tpane=map.getPane('trailPane');tpane.style.zIndex=357;tpane.style.filter='saturate(2.6) brightness(1.4) contrast(1.25) drop-shadow(0 0 1px #000)';
   var TRAIL_URL='https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer';
-  var trails=new EsriDyn(TRAIL_URL,{pane:'trailPane',opacity:0.95,maxZoom:22,exp:'layers=show:11,37'});
-  function trailNoteUpd(){var nb=document.getElementById('trailNote');if(nb)nb.style.display=(map.hasLayer(trails)&&map.getZoom()<11)?'block':'none';}
-  document.getElementById('t_trails').onchange=function(e){if(e.target.checked)trails.addTo(map);else{map.removeLayer(trails);document.getElementById('trailTip').style.display='none';}trailNoteUpd();};
+  var trails=new EsriDyn(TRAIL_URL,{pane:'trailPane',opacity:0.95,maxZoom:22,exp:'layers=show:11,37'}),trailsOn=false;
+  // keep the tile layer attached but hide its pane when off, so toggling never re-fetches tiles
+  trails.addTo(map);tpane.style.display='none';
+  function trailNoteUpd(){var nb=document.getElementById('trailNote');if(nb)nb.style.display=(trailsOn&&map.getZoom()<11)?'block':'none';}
+  document.getElementById('t_trails').onchange=function(e){trailsOn=e.target.checked;tpane.style.display=trailsOn?'':'none';if(!trailsOn)document.getElementById('trailTip').style.display='none';trailNoteUpd();};
   map.on('zoomend',trailNoteUpd);
   // hover a trail -> identify against the USGS service, show name + details + info link
   (function(){
@@ -640,7 +647,7 @@ window.addEventListener('load', function(){
       }).catch(function(){});
     }
     tmc.addEventListener('mousemove',function(ev){
-      if(!map.hasLayer(trails)||map.getZoom()<11){tip.style.display='none';return;}
+      if(!trailsOn||map.getZoom()<11){tip.style.display='none';return;}
       if(tipOver)return;
       if(ev.target.closest&&ev.target.closest('.leaflet-control,#smaLegend,#trailTip,.leaflet-marker-icon'))return;
       clearTimeout(timer);var cx=ev.clientX,cy=ev.clientY,ll=map.mouseEventToLatLng(ev);
@@ -659,15 +666,10 @@ window.addEventListener('load', function(){
       var href='https://www.google.com/maps/search/'+q+'/@'+ll.lat.toFixed(5)+','+ll.lng.toFixed(5)+',13z';
       m.bindPopup('<b>'+nm.replace(/[&<>]/g,'')+'</b><br>Trailhead<br><a href="'+href+'" target="_blank" rel="noopener">trailhead info \u2197</a>');
       return m;}}),thOn=false;
-  function refreshTH(){if(!thOn)return;var nb=document.getElementById('thNote');
-    if(map.getZoom()<10){thLayer.clearLayers();if(nb)nb.style.display='block';return;}
-    if(nb)nb.style.display='none';
-    var b=map.getBounds(),env=b.getWest()+','+b.getSouth()+','+b.getEast()+','+b.getNorth();
-    var url=TH_URL+'?f=geojson&where='+encodeURIComponent('1=1')+'&geometry='+encodeURIComponent(env)+
-      '&geometryType=esriGeometryEnvelope&inSR=4326&outSR=4326&spatialRel=esriSpatialRelIntersects&returnGeometry=true&outFields=Name&resultRecordCount=2000';
-    fetch(url).then(function(r){return r.json();}).then(function(g){thLayer.clearLayers();if(g&&g.features)thLayer.addData(g);}).catch(function(){});}
-  document.getElementById('t_trailheads').onchange=function(e){thOn=e.target.checked;if(thOn){thLayer.addTo(map);refreshTH();}else{map.removeLayer(thLayer);thLayer.clearLayers();var nb=document.getElementById('thNote');if(nb)nb.style.display='none';}};
-  map.on('moveend',function(){if(thOn)refreshTH();});
+  // trailheads are baked in (TH_DATA); populate once, then just show/hide the layer
+  var thFilled=false;
+  function fillTH(){if(thFilled)return;if(TH_DATA&&TH_DATA.features&&TH_DATA.features.length){thLayer.addData(TH_DATA);thFilled=true;}}
+  document.getElementById('t_trailheads').onchange=function(e){thOn=e.target.checked;var nb=document.getElementById('thNote');if(nb)nb.style.display='none';if(thOn){fillTH();thLayer.addTo(map);}else{map.removeLayer(thLayer);}};
   // Snake River watershed — visual hierarchy: bold mainstem, medium tributaries, faint optional creek detail
   map.createPane('snakeNhdPane');var snp=map.getPane('snakeNhdPane');snp.style.zIndex=356;snp.style.filter='saturate(1.5) brightness(1.15)';
   map.createPane('snakeAccPane');var sap=map.getPane('snakeAccPane');sap.style.zIndex=359;sap.style.filter='drop-shadow(0 0 1px #fff200)';
@@ -709,42 +711,30 @@ window.addEventListener('load', function(){
   document.getElementById('t_weiser').onchange=function(e){if(e.target.checked)showWeiser();else{if(weiserLayer)map.removeLayer(weiserLayer);wNote('');}};
   // Peaks by elevation: OSM natural=peak nodes within view, filtered to the elevation band, brightly marked
   map.createPane('peakPane');var pkp=map.getPane('peakPane');pkp.style.zIndex=620;pkp.style.filter='drop-shadow(0 0 3px #ff1ecb)';
-  var peakLayer=L.layerGroup(),peaksOn=false,peakBusy=false,peakTimer=null;
-  var OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+  var peakLayer=L.layerGroup(),peaksOn=false;
   function peakNote(t){var nb=document.getElementById('peakNote');if(nb){if(t){nb.textContent=t;nb.style.display='block';}else nb.style.display='none';}}
+  // peaks are baked in (PEAKS_DATA); toggling just filters the stored summits by elevation band
   function refreshPeaks(){
+    peakLayer.clearLayers();
     if(!peaksOn)return;
-    if(map.getZoom()<8){peakLayer.clearLayers();peakNote('zoom in to load peaks');return;}
     var mn=parseFloat(document.getElementById('pkMin').value),mx=parseFloat(document.getElementById('pkMax').value);
     if(isNaN(mn))mn=-1e9;if(isNaN(mx))mx=1e9;if(mn>mx){var t=mn;mn=mx;mx=t;}
-    var mnM=mn/3.28084,mxM=mx/3.28084;  // inputs are feet; OSM ele is meters
-    var b=map.getBounds(),bbox=b.getSouth().toFixed(5)+','+b.getWest().toFixed(5)+','+b.getNorth().toFixed(5)+','+b.getEast().toFixed(5);
-    var q='[out:json][timeout:25];node["natural"~"peak|volcano"]["ele"]('+bbox+');out body;';
-    peakNote('loading peaks\u2026');peakBusy=true;
-    var tries=0;
-    function go(){var url=OVERPASS[tries%OVERPASS.length]+'?data='+encodeURIComponent(q);
-      fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){
-        peakBusy=false;peakLayer.clearLayers();
-        var els=(d&&d.elements)||[],n=0;
-        els.forEach(function(el){
-          var raw=(el.tags&&el.tags.ele||'').toString().replace(',','.');var ele=parseFloat(raw);
-          if(isNaN(ele)||ele<mnM||ele>mxM)return;n++;
-          var ft=Math.round(ele*3.28084);
-          var nm=(el.tags&&(el.tags.name||el.tags['name:en']))||'';
-          var m=L.circleMarker([el.lat,el.lon],{pane:'peakPane',radius:6,color:'#3b0030',weight:1.5,fillColor:'#ff1ecb',fillOpacity:1});
-          m.bindTooltip((nm?nm+' \u00b7 ':'')+ft+' ft',{className:'pk-lbl',direction:'top',offset:[0,-5],permanent:true});
-          var q2=encodeURIComponent((nm||'peak')+' summit');
-          m.bindPopup('<b>'+(nm||'Peak').replace(/[&<>]/g,'')+'</b><br>'+ft+' ft ('+Math.round(ele)+' m)<br><a href="https://www.google.com/maps/search/'+q2+'/@'+el.lat.toFixed(5)+','+el.lon.toFixed(5)+',13z" target="_blank" rel="noopener">peak info \u2197</a>');
-          peakLayer.addLayer(m);
-        });
-        peakNote(n?'':'no peaks in range here');
-      }).catch(function(){tries++;if(tries<OVERPASS.length){go();}else{peakBusy=false;peakNote('peak service busy \u2014 try again');}});
-    }
-    go();
+    var feats=(PEAKS_DATA&&PEAKS_DATA.features)||[],n=0;
+    feats.forEach(function(f){
+      var p=f.properties||{},ft=p.ele_ft;
+      if(typeof ft!=='number'||ft<mn||ft>mx)return;
+      var c=f.geometry&&f.geometry.coordinates;if(!c)return;n++;
+      var lat=c[1],lon=c[0],nm=p.name||'';
+      var m=L.circleMarker([lat,lon],{pane:'peakPane',radius:6,color:'#3b0030',weight:1.5,fillColor:'#ff1ecb',fillOpacity:1});
+      m.bindTooltip((nm?nm+' \u00b7 ':'')+ft+' ft',{className:'pk-lbl',direction:'top',offset:[0,-5],permanent:true});
+      var q2=encodeURIComponent((nm||'peak')+' summit');
+      m.bindPopup('<b>'+(nm||'Peak').replace(/[&<>]/g,'')+'</b><br>'+ft+' ft ('+Math.round(p.ele_m||ft/3.28084)+' m)<br><a href="https://www.google.com/maps/search/'+q2+'/@'+lat.toFixed(5)+','+lon.toFixed(5)+',13z" target="_blank" rel="noopener">peak info \u2197</a>');
+      peakLayer.addLayer(m);
+    });
+    peakNote(n?'':'no peaks in this range');
   }
   document.getElementById('t_peaks').onchange=function(e){peaksOn=e.target.checked;if(peaksOn){peakLayer.addTo(map);refreshPeaks();}else{map.removeLayer(peakLayer);peakLayer.clearLayers();peakNote('');}};
   ['pkMin','pkMax'].forEach(function(id){document.getElementById(id).addEventListener('change',function(){if(peaksOn)refreshPeaks();});});
-  map.on('moveend',function(){if(!peaksOn)return;clearTimeout(peakTimer);peakTimer=setTimeout(refreshPeaks,350);});
   // ZIP code outlines + labels (Census 2020 ZCTA boundaries, fetched live for the embedded list)
   map.createPane('zipPane');map.getPane('zipPane').style.zIndex=359;
   var ZIP_URL='https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/PUMA_TAD_TAZ_UGA_ZCTA/MapServer/4/query';
@@ -789,17 +779,10 @@ window.addEventListener('load', function(){
   map.createPane('accessPane');map.getPane('accessPane').style.zIndex=331;
   var ACCESS_URL='https://services.arcgis.com/v01gqwM5QqNysAAi/ArcGIS/rest/services/PADUS_Public_Access/FeatureServer/0/query';
   var accessLayer=L.geoJSON(null,{pane:'accessPane',interactive:false,style:{stroke:false,fillColor:'#000',fillOpacity:.55}}),accessOn=false;
-  function refreshAccess(){if(!accessOn)return;var box=document.getElementById('accessNote');
-    if(map.getZoom()<7){accessLayer.clearLayers();if(box)box.style.display='block';return;}
-    if(box)box.style.display='none';
-    var b=map.getBounds(),env=b.getWest()+','+b.getSouth()+','+b.getEast()+','+b.getNorth();
-    var off=(360/(256*Math.pow(2,map.getZoom())))*1.5;
-    var url=ACCESS_URL+'?f=geojson&where='+encodeURIComponent("Pub_Access IN ('RA','XA')")+
-      '&geometry='+encodeURIComponent(env)+'&geometryType=esriGeometryEnvelope&inSR=4326&outSR=4326'+
-      '&spatialRel=esriSpatialRelIntersects&returnGeometry=true&maxAllowableOffset='+off+'&resultRecordCount=2000&outFields=Pub_Access';
-    fetch(url).then(function(r){return r.json();}).then(function(g){accessLayer.clearLayers();if(g&&g.features)accessLayer.addData(g);}).catch(function(){});}
-  document.getElementById('t_access').onchange=function(e){accessOn=e.target.checked;if(accessOn){accessLayer.addTo(map);refreshAccess();}else{map.removeLayer(accessLayer);accessLayer.clearLayers();var nb=document.getElementById('accessNote');if(nb)nb.style.display='none';}};
-  map.on('moveend',function(){if(accessOn)refreshAccess();});
+  // limited-access lands are baked in (ACCESS_DATA); populate once, then show/hide
+  var accessFilled=false;
+  function fillAccess(){if(accessFilled)return;if(ACCESS_DATA&&ACCESS_DATA.features&&ACCESS_DATA.features.length){accessLayer.addData(ACCESS_DATA);accessFilled=true;}}
+  document.getElementById('t_access').onchange=function(e){accessOn=e.target.checked;var nb=document.getElementById('accessNote');if(nb)nb.style.display='none';if(accessOn){fillAccess();accessLayer.addTo(map);}else{map.removeLayer(accessLayer);}};
 
   // ---- rare-mammal approximate ranges (illustrative, not survey data) ----
   map.createPane('rarePane');map.getPane('rarePane').style.zIndex=355;
@@ -897,12 +880,10 @@ window.addEventListener('load', function(){
   // dim tribal lands (Census Federal American Indian Reservations)
   map.createPane('tribalPane');map.getPane('tribalPane').style.zIndex=356;
   var tribalLayer=L.geoJSON(null,{pane:'tribalPane',interactive:false,style:{stroke:false,fillColor:'#000',fillOpacity:.4}}),tribalOn=false;
-  function refreshTribal(){if(!tribalOn||map.getZoom()<4)return;var b=map.getBounds();
-    var env=b.getWest()+','+b.getSouth()+','+b.getEast()+','+b.getNorth();
-    fetch('https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/AIANNHA/MapServer/2/query?f=geojson&where=1%3D1&returnGeometry=true&inSR=4326&outSR=4326&geometryType=esriGeometryEnvelope&spatialRel=esriSpatialRelIntersects&geometry='+encodeURIComponent(env))
-      .then(function(r){return r.json();}).then(function(g){tribalLayer.clearLayers();if(g&&g.features)tribalLayer.addData(g);}).catch(function(){});}
-  document.getElementById('t_tribal').onchange=function(e){tribalOn=e.target.checked;if(tribalOn){tribalLayer.addTo(map);refreshTribal();}else{map.removeLayer(tribalLayer);tribalLayer.clearLayers();}};
-  map.on('moveend',function(){if(tribalOn)refreshTribal();});
+  // tribal lands are baked in (TRIBAL_DATA); populate once, then show/hide
+  var tribalFilled=false;
+  function fillTribal(){if(tribalFilled)return;if(TRIBAL_DATA&&TRIBAL_DATA.features&&TRIBAL_DATA.features.length){tribalLayer.addData(TRIBAL_DATA);tribalFilled=true;}}
+  document.getElementById('t_tribal').onchange=function(e){tribalOn=e.target.checked;if(tribalOn){fillTribal();tribalLayer.addTo(map);}else{map.removeLayer(tribalLayer);}};
   var blackouts={};
   function setBlackout(ab,on){
     if(on){if(!blackouts[ab]){blackouts[ab]=L.geoJSON({type:'FeatureCollection',features:STATES.features.filter(function(f){return f.id===ab;})},{pane:'blackoutPane',interactive:false,style:{stroke:false,fillColor:'#000',fillOpacity:.5}});}blackouts[ab].addTo(map);}
@@ -1015,6 +996,19 @@ window.addEventListener('load', function(){
   renderBuilder();
 
   buildBook();renderOverlays();renderPtList();recomputeIx();
+
+  // load the prefetched overlays once at startup from sidecar JSON files; toggles never fetch again
+  (function loadOverlayData(){
+    function grab(u){return fetch(u).then(function(r){if(!r.ok)throw 0;return r.json();}).catch(function(){return null;});}
+    Promise.all([grab('peaks.json'),grab('trailheads.json'),grab('access.json'),grab('tribal.json')]).then(function(d){
+      if(d[0])PEAKS_DATA=d[0];if(d[1])TH_DATA=d[1];if(d[2])ACCESS_DATA=d[2];if(d[3])TRIBAL_DATA=d[3];
+      // if the user already switched an overlay on before its data arrived, populate it now
+      if(peaksOn)refreshPeaks();
+      if(thOn){fillTH();thLayer.addTo(map);}
+      if(accessOn){fillAccess();accessLayer.addTo(map);}
+      if(tribalOn){fillTribal();tribalLayer.addTo(map);}
+    });
+  })();
 });
 </script>
 </body></html>
@@ -1028,4 +1022,11 @@ SNAKEMAIN_JSON=open("data/snake_main.json",encoding="utf-8").read()
 SNAKETRIB_JSON=open("data/snake_trib.json",encoding="utf-8").read()
 out=HTML.replace("/*__BOOK_DATA__*/",DATA_JSON).replace("/*__STATES_DATA__*/",STATES_JSON).replace("/*__CANADA_DATA__*/",CANADA_JSON).replace("/*__MEXICO_DATA__*/",MEXICO_JSON).replace("/*__TZPAC_DATA__*/",TZPAC_JSON).replace("/*__TZMTN_DATA__*/",TZMTN_JSON).replace("/*__SNAKEMAIN_DATA__*/",SNAKEMAIN_JSON).replace("/*__SNAKETRIB_DATA__*/",SNAKETRIB_JSON)
 open("docs/index.html","w",encoding="utf-8").write(out)
+# copy the large prefetched overlays into docs/ as sidecar files (the app fetches them once at startup)
+for fn in ("peaks.json","trailheads.json","access.json","tribal.json"):
+    src=os.path.join("data",fn)
+    if os.path.exists(src):
+        shutil.copyfile(src,os.path.join("docs",fn))
+    else:
+        print("  note: data/%s missing - run fetch_data.py to populate the overlay"%fn)
 print("wrote",len(out),"bytes;",len(BOOK),"book locations")
